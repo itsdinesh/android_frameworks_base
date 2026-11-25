@@ -5207,16 +5207,21 @@ public class PhoneWindowManager implements WindowManagerPolicy {
             return 0;
         }
 
-        // Fujitsu Arrows Tab extra shortcut button: open the power menu on
-        // every press, independent of press duration.  The EC emits repeated
-        // down/up pairs while held, hence the short debounce.
-        if (keyCode == KeyEvent.KEYCODE_PROG1 && down) {
-            final long now = SystemClock.uptimeMillis();
-            if (now - mFujitsuShortcutLastTime > 700) {
-                mFujitsuShortcutLastTime = now;
-                showGlobalActions();
+        // Fujitsu Arrows Tab extra shortcut button: the kernel driver emits
+        // KEY_PROG1 (Linux 148) and a device-specific keylayout maps it to
+        // BUTTON_1.  Open the power menu on every press, independent of press
+        // duration.  The EC emits repeated down/up pairs while held, hence
+        // the short debounce.
+        if (keyCode == KeyEvent.KEYCODE_BUTTON_1 && down) {
+            final String devName = event.getDeviceName();
+            if (devName == null || devName.contains("Fujitsu")) {
+                final long now = SystemClock.uptimeMillis();
+                if (now - mFujitsuShortcutLastTime > 700) {
+                    mFujitsuShortcutLastTime = now;
+                    showGlobalActions();
+                }
+                return 0;
             }
-            return 0;
         }
 
         final boolean interactive = (policyFlags & FLAG_INTERACTIVE) != 0;
