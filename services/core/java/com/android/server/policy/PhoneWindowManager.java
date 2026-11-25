@@ -5213,15 +5213,12 @@ public class PhoneWindowManager implements WindowManagerPolicy {
         // duration.  The EC emits repeated down/up pairs while held, hence
         // the short debounce.
         if (keyCode == KeyEvent.KEYCODE_BUTTON_1 && down) {
-            final String devName = event.getDeviceName();
-            if (devName == null || devName.contains("Fujitsu")) {
-                final long now = SystemClock.uptimeMillis();
-                if (now - mFujitsuShortcutLastTime > 700) {
-                    mFujitsuShortcutLastTime = now;
-                    showGlobalActions();
-                }
-                return 0;
+            final long now = SystemClock.uptimeMillis();
+            if (now - mFujitsuShortcutLastTime > 700) {
+                mFujitsuShortcutLastTime = now;
+                showGlobalActions();
             }
+            return 0;
         }
 
         final boolean interactive = (policyFlags & FLAG_INTERACTIVE) != 0;
