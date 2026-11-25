@@ -533,6 +533,13 @@ public class PhoneWindowManager implements WindowManagerPolicy {
     // handler thread.  We'll need to resolve this someday by teaching the input dispatcher
     // to hold wakelocks during dispatch and eliminating the critical path.
     volatile boolean mPowerKeyHandled;
+
+    // Fujitsu Arrows Tab (FARV04001Z) extra shortcut button.  The kernel's
+    // fujitsu-tablet driver maps EC bit 3 to KEY_PROG1; handle it here so a
+    // single press always opens the power menu (the physical power button
+    // remains a plain display-off / long-press-menu button).
+    private long mFujitsuShortcutLastTime = 0;
+
     volatile boolean mBackKeyHandled;
     volatile boolean mEndCallKeyHandled;
     volatile boolean mCameraGestureTriggered;
@@ -5196,6 +5203,18 @@ public class PhoneWindowManager implements WindowManagerPolicy {
                 if (hdmiControl != null) {
                     hdmiControl.turnOnTv();
                 }
+            }
+            return 0;
+        }
+
+        // Fujitsu Arrows Tab extra shortcut button: open the power menu on
+        // every press, independent of press duration.  The EC emits repeated
+        // down/up pairs while held, hence the short debounce.
+        if (keyCode == KeyEvent.KEYCODE_PROG1 && down) {
+            final long now = SystemClock.uptimeMillis();
+            if (now - mFujitsuShortcutLastTime > 700) {
+                mFujitsuShortcutLastTime = now;
+                showGlobalActions();
             }
             return 0;
         }
