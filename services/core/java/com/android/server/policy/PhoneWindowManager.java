@@ -407,6 +407,10 @@ public class PhoneWindowManager implements WindowManagerPolicy {
 
     private static final int POWER_BUTTON_SUPPRESSION_DELAY_DEFAULT_MILLIS = 800;
 
+    // Delay before forcing S3 after a power-button screen-off, so the display can finish
+    // powering down and any media state can settle.
+    private static final long POWER_BUTTON_S3_DELAY_MILLIS = 1000;
+
     private static final String ACTION_TORCH_OFF =
             "com.android.server.policy.PhoneWindowManager.ACTION_TORCH_OFF";
 
@@ -447,6 +451,10 @@ public class PhoneWindowManager implements WindowManagerPolicy {
      */
     private final Object mLock = new Object();
 
+    private final Object mSmartSleepLock = new Object();
+    private int mSmartSleepGeneration;
+    private boolean mSmartSuspendInProgress;
+
     /** List of {@link ScreenOnListener}s which do not belong to the default display. */
     private final SparseArray<ScreenOnListener> mScreenOnListeners = new SparseArray<>();
 
@@ -454,6 +462,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
     WindowManagerFuncs mWindowManagerFuncs;
     WindowManagerInternal mWindowManagerInternal;
     PowerManager mPowerManager;
+    AudioManager mAudioManager;
     ActivityManagerInternal mActivityManagerInternal;
     IActivityManager mActivityManagerService;
     ActivityTaskManagerInternal mActivityTaskManagerInternal;
@@ -1466,12 +1475,78 @@ public class PhoneWindowManager implements WindowManagerPolicy {
         }
 
         sleepDefaultDisplay(eventTime, PowerManager.GO_TO_SLEEP_REASON_POWER_BUTTON, flags);
+        scheduleSmartSuspendAfterPowerButtonSleep();
         return true;
     }
 
     private void sleepDefaultDisplay(long eventTime, int reason, int flags) {
         mRequestedOrSleepingDefaultDisplay = true;
         mPowerManager.goToSleep(eventTime, reason, flags);
+    }
+
+    /**
+     * Turns a power-button screen-off into a hardware S3 suspend when no media is playing.
+     * If media is active, the device stays in the normal screen-off state so playback continues.
+     * Must run off the main thread because {@link PowerManager#forceSuspend()} blocks until
+     * resume and holds PowerManagerService's lock across the native suspend call.
+     */
+    private void scheduleSmartSuspendAfterPowerButtonSleep() {
+        final PowerManager powerManager = mPowerManager;
+        final AudioManager audioManager = mAudioManager;
+        if (powerManager == null || audioManager == null) {
+            return;
+        }
+        final int generation;
+        synchronized (mSmartSleepLock) {
+            generation = ++mSmartSleepGeneration;
+        }
+        new Thread(() -> {
+            try {
+                Thread.sleep(POWER_BUTTON_S3_DELAY_MILLIS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            synchronized (mSmartSleepLock) {
+                if (generation != mSmartSleepGeneration) {
+                    Slog.i(TAG, "Smart sleep: superseded by a newer power-button press");
+                    return;
+                }
+                if (powerManager.isInteractive()) {
+                    Slog.i(TAG, "Smart sleep: display became interactive again, staying awake");
+                    return;
+                }
+                if (mSmartSuspendInProgress) {
+                    Slog.i(TAG, "Smart sleep: S3 suspend already in progress");
+                    return;
+                }
+            }
+            final boolean musicActive =
+                    audioManager.isMusicActive() || audioManager.isMusicActiveRemotely();
+            synchronized (mSmartSleepLock) {
+                if (generation != mSmartSleepGeneration) {
+                    Slog.i(TAG, "Smart sleep: superseded before suspend");
+                    return;
+                }
+                if (powerManager.isInteractive()) {
+                    Slog.i(TAG, "Smart sleep: display became interactive before suspend");
+                    return;
+                }
+                if (musicActive) {
+                    Slog.i(TAG, "Smart sleep: media active, leaving display off only");
+                    return;
+                }
+                mSmartSuspendInProgress = true;
+            }
+            try {
+                Slog.i(TAG, "Smart sleep: no media active, entering S3 suspend");
+                powerManager.forceSuspend();
+            } finally {
+                synchronized (mSmartSleepLock) {
+                    mSmartSuspendInProgress = false;
+                }
+            }
+        }, "PowerButtonSmartSuspend").start();
     }
 
     private void shortPressPowerGoHome() {
@@ -2576,6 +2651,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
                 | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
 
         mPowerManager = (PowerManager) mContext.getSystemService(Context.POWER_SERVICE);
+        mAudioManager = (AudioManager) mContext.getSystemService(Context.AUDIO_SERVICE);
         mBroadcastWakeLock = mPowerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
                 "PhoneWindowManager.mBroadcastWakeLock");
         mPowerKeyWakeLock = mPowerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
