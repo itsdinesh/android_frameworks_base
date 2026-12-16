@@ -367,6 +367,7 @@ public final class PowerManagerService extends SystemService
     private float mKeyboardBrightness;
 
     private boolean mButtonLightOnKeypressOnly;
+    private boolean mDisplayOffOnly;
 
     private final InattentiveSleepWarningController mInattentiveSleepWarningOverlayController;
     private final AmbientDisplaySuppressionController mAmbientDisplaySuppressionController;
@@ -2279,6 +2280,14 @@ public final class PowerManagerService extends SystemService
         if (mForceSuspendActive || !mSystemReady) {
             return;
         }
+        if (mDisplayOffOnly) {
+            mDisplayOffOnly = false;
+            mDirty |= DIRTY_SETTINGS;
+            // Reset user activity so the display comes back bright, not dimmed/off.
+            userActivityNoUpdateLocked(eventTime,
+                    PowerManager.USER_ACTIVITY_EVENT_OTHER, 0, Process.SYSTEM_UID);
+            updatePowerStateLocked();
+        }
         powerGroup.wakeUpLocked(eventTime, reason, details, uid, opPackageName, opUid,
                 LatencyTracker.getInstance(mContext));
     }
@@ -3428,6 +3437,11 @@ public final class PowerManagerService extends SystemService
         final long time = mClock.uptimeMillis();
         for (int idx = 0; idx < mPowerGroups.size(); idx++) {
             final PowerGroup powerGroup = mPowerGroups.valueAt(idx);
+            if (mDisplayOffOnly) {
+                // Display is intentionally off while media keeps the device awake;
+                // suppress idle timeouts so playback is not paused.
+                continue;
+            }
             if (!(powerGroup.getWakefulnessLocked() == WAKEFULNESS_AWAKE
                     && isItBedTimeYetLocked(powerGroup))) {
                 continue;
@@ -3679,9 +3693,9 @@ public final class PowerManagerService extends SystemService
         if (!mDreamsDisabledByAmbientModeSuppressionConfig) {
             return;
         }
-        if (!isSuppressed && mIsPowered && mDreamsSupportedConfig && mDreamsEnabledSetting
-                && shouldNapAtBedTimeLocked() && isItBedTimeYetLocked(
-                mPowerGroups.get(Display.DEFAULT_DISPLAY_GROUP))) {
+        if (!isSuppressed && !mDisplayOffOnly && mIsPowered && mDreamsSupportedConfig
+                && mDreamsEnabledSetting && shouldNapAtBedTimeLocked()
+                && isItBedTimeYetLocked(mPowerGroups.get(Display.DEFAULT_DISPLAY_GROUP))) {
             napInternal(SystemClock.uptimeMillis(), Process.SYSTEM_UID, /* allowWake= */ true);
         } else if (isSuppressed) {
             mDirty |= DIRTY_SETTINGS;
@@ -3785,7 +3799,7 @@ public final class PowerManagerService extends SystemService
                                 : new PowerSaveState.Builder().build(),
                         sQuiescent, mDozeAfterScreenOff, mBootCompleted,
                         mScreenBrightnessBoostInProgress, mRequestWaitForNegativeProximity,
-                        mBrightWhenDozingConfig);
+                        mBrightWhenDozingConfig, mDisplayOffOnly);
                 int wakefulness = powerGroup.getWakefulnessLocked();
                 if (DEBUG_SPEW) {
                     Slog.d(TAG, "updateDisplayPowerStateLocked: displayReady=" + ready
@@ -3868,7 +3882,7 @@ public final class PowerManagerService extends SystemService
     int getDesiredScreenPolicyLocked(int groupId) {
         return mPowerGroups.get(groupId).getDesiredScreenPolicyLocked(sQuiescent,
                 mDozeAfterScreenOff, mBootCompleted,
-                mScreenBrightnessBoostInProgress, mBrightWhenDozingConfig);
+                mScreenBrightnessBoostInProgress, mBrightWhenDozingConfig, mDisplayOffOnly);
     }
 
     @VisibleForTesting
@@ -7246,6 +7260,11 @@ public final class PowerManagerService extends SystemService
         final long ident = Binder.clearCallingIdentity();
         try {
             synchronized (mLock) {
+                final boolean wasDisplayOffOnly = mDisplayOffOnly;
+                mDisplayOffOnly = false;
+                if (wasDisplayOffOnly) {
+                    mDirty |= DIRTY_SETTINGS;
+                }
                 for (int i = 0; i < groupIds.size(); i++) {
                     int groupId = groupIds.get(i);
                     PowerGroup powerGroup = mPowerGroups.get(groupId);
@@ -7271,14 +7290,45 @@ public final class PowerManagerService extends SystemService
                         dozePowerGroupLocked(powerGroup, eventTime, reason, uid);
                     }
                 }
+                if (wasDisplayOffOnly) {
+                    updatePowerStateLocked();
+                }
             }
         } finally {
             Binder.restoreCallingIdentity(ident);
         }
     }
 
+    private void setDisplayOffOnlyInternal(boolean offOnly) {
+        synchronized (mLock) {
+            if (mDisplayOffOnly != offOnly) {
+                mDisplayOffOnly = offOnly;
+                mDirty |= DIRTY_SETTINGS;
+                if (!offOnly) {
+                    userActivityNoUpdateLocked(mClock.uptimeMillis(),
+                            PowerManager.USER_ACTIVITY_EVENT_OTHER, 0, Process.SYSTEM_UID);
+                }
+                updatePowerStateLocked();
+            }
+        }
+    }
+
+    private boolean isDisplayOffOnlyInternal() {
+        synchronized (mLock) {
+            return mDisplayOffOnly;
+        }
+    }
+
     @VisibleForTesting
     final class LocalService extends PowerManagerInternal {
+        public void setDisplayOffOnly(boolean offOnly) {
+            setDisplayOffOnlyInternal(offOnly);
+        }
+
+        public boolean isDisplayOffOnly() {
+            return isDisplayOffOnlyInternal();
+        }
+
         @Override
         public void setButtonBrightnessOverrideFromWindowManager(float screenBrightness) {
             mContext.enforceCallingOrSelfPermission(android.Manifest.permission.DEVICE_POWER, null);

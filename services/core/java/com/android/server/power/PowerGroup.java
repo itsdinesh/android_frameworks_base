@@ -424,9 +424,17 @@ public class PowerGroup {
     int getDesiredScreenPolicyLocked(boolean quiescent, boolean dozeAfterScreenOff,
             boolean bootCompleted, boolean screenBrightnessBoostInProgress,
             boolean brightWhenDozing) {
+        return getDesiredScreenPolicyLocked(quiescent, dozeAfterScreenOff, bootCompleted,
+                screenBrightnessBoostInProgress, brightWhenDozing, false);
+    }
+
+    @VisibleForTesting
+    int getDesiredScreenPolicyLocked(boolean quiescent, boolean dozeAfterScreenOff,
+            boolean bootCompleted, boolean screenBrightnessBoostInProgress,
+            boolean brightWhenDozing, boolean displayOffOnly) {
         final int wakefulness = getWakefulnessLocked();
         final int wakeLockSummary = getWakeLockSummaryLocked();
-        if (wakefulness == WAKEFULNESS_ASLEEP || quiescent) {
+        if (wakefulness == WAKEFULNESS_ASLEEP || quiescent || displayOffOnly) {
             return DisplayPowerRequest.POLICY_OFF;
         } else if (wakefulness == WAKEFULNESS_DOZING) {
             if ((wakeLockSummary & WAKE_LOCK_DOZE) != 0) {
@@ -463,8 +471,20 @@ public class PowerGroup {
             boolean dozeAfterScreenOff, boolean bootCompleted,
             boolean screenBrightnessBoostInProgress, boolean waitForNegativeProximity,
             boolean brightWhenDozing) {
+        return updateLocked(screenBrightnessOverride, useProximitySensor, boostScreenBrightness,
+                dozeScreenState, dozeScreenBrightness, overrideDrawWakeLock, powerSaverState,
+                quiescent, dozeAfterScreenOff, bootCompleted, screenBrightnessBoostInProgress,
+                waitForNegativeProximity, brightWhenDozing, false);
+    }
+
+    boolean updateLocked(float screenBrightnessOverride, boolean useProximitySensor,
+            boolean boostScreenBrightness, int dozeScreenState, float dozeScreenBrightness,
+            boolean overrideDrawWakeLock, PowerSaveState powerSaverState, boolean quiescent,
+            boolean dozeAfterScreenOff, boolean bootCompleted,
+            boolean screenBrightnessBoostInProgress, boolean waitForNegativeProximity,
+            boolean brightWhenDozing, boolean displayOffOnly) {
         mDisplayPowerRequest.policy = getDesiredScreenPolicyLocked(quiescent, dozeAfterScreenOff,
-                bootCompleted, screenBrightnessBoostInProgress, brightWhenDozing);
+                bootCompleted, screenBrightnessBoostInProgress, brightWhenDozing, displayOffOnly);
         mDisplayPowerRequest.screenBrightnessOverride = screenBrightnessOverride;
         mDisplayPowerRequest.useProximitySensor = useProximitySensor;
         mDisplayPowerRequest.boostScreenBrightness = boostScreenBrightness;

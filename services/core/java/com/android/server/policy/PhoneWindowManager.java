@@ -269,6 +269,7 @@ import java.io.FileReader;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -411,6 +412,11 @@ public class PhoneWindowManager implements WindowManagerPolicy {
     // powering down and any media state can settle.
     private static final long POWER_BUTTON_S3_DELAY_MILLIS = 1000;
 
+    // Poll interval while display-off-only media mode is active, and grace period before
+    // treating stopped media as a reason to enter normal sleep.
+    private static final long DISPLAY_OFF_ONLY_POLL_MILLIS = 2000;
+    private static final long DISPLAY_OFF_ONLY_MEDIA_STOP_GRACE_MILLIS = 1000;
+
     private static final String ACTION_TORCH_OFF =
             "com.android.server.policy.PhoneWindowManager.ACTION_TORCH_OFF";
 
@@ -454,6 +460,13 @@ public class PhoneWindowManager implements WindowManagerPolicy {
     private final Object mSmartSleepLock = new Object();
     private int mSmartSleepGeneration;
     private boolean mSmartSuspendInProgress;
+    private int mDisplayOffOnlyGeneration;
+    private volatile boolean mDisplayOffOnlyActive;
+    private volatile boolean mDisplayOffOnlyEntering;
+    private volatile boolean mInputSuppressedForDisplayOffOnly;
+    private volatile boolean mSwallowDisplayOffOnlyGesture;
+    private volatile Method mSetDisplayOffOnlyMethod;
+    private volatile Method mIsDisplayOffOnlyMethod;
 
     /** List of {@link ScreenOnListener}s which do not belong to the default display. */
     private final SparseArray<ScreenOnListener> mScreenOnListeners = new SparseArray<>();
@@ -1381,6 +1394,9 @@ public class PhoneWindowManager implements WindowManagerPolicy {
     }
 
     private boolean shouldHandleShortPressPowerAction(boolean interactive, long eventTime) {
+        if (mDisplayOffOnlyActive) {
+            return true;
+        }
         if (mSupportShortPressPowerWhenDefaultDisplayOn) {
             final boolean defaultDisplayOn = Display.isOnState(mDefaultDisplay.getState());
             final boolean beganFromDefaultDisplayOn =
@@ -1456,6 +1472,16 @@ public class PhoneWindowManager implements WindowManagerPolicy {
      * sleep.
      */
     private boolean sleepDefaultDisplayFromPowerButton(long eventTime, int flags) {
+        if (mDisplayOffOnlyActive) {
+            if (isPowerManagerDisplayOffOnly()) {
+                exitDisplayOffOnlyMode("power button");
+            } else {
+                // A power-key wake-up already cleared display-off-only in PowerManager;
+                // just finish restoring input interactivity and keep the display on.
+                reconcileExternalDisplayOffOnlyExit();
+            }
+            return true;
+        }
         // Before we actually go to sleep, we check the last wakeup reason.
         // If the device very recently woke up from a gesture (like user lifting their device)
         // then ignore the sleep instruction. This is because users have developed
@@ -1474,6 +1500,10 @@ public class PhoneWindowManager implements WindowManagerPolicy {
             }
         }
 
+        if (isMediaActive()) {
+            enterDisplayOffOnlyMode();
+            return true;
+        }
         sleepDefaultDisplay(eventTime, PowerManager.GO_TO_SLEEP_REASON_POWER_BUTTON, flags);
         scheduleSmartSuspendAfterPowerButtonSleep();
         return true;
@@ -1547,6 +1577,268 @@ public class PhoneWindowManager implements WindowManagerPolicy {
                 }
             }
         }, "PowerButtonSmartSuspend").start();
+    }
+
+    private boolean isMediaActive() {
+        final AudioManager audioManager = mAudioManager;
+        return audioManager != null
+                && (audioManager.isMusicActive() || audioManager.isMusicActiveRemotely());
+    }
+
+    /**
+     * Reflective bridge to PowerManagerService.LocalService so the display-off-only API can
+     * stay inside services.jar without requiring a framework.jar/boot-image update.
+     */
+    private boolean setPowerManagerDisplayOffOnly(boolean offOnly) {
+        final PowerManagerInternal powerManagerInternal = mPowerManagerInternal;
+        if (powerManagerInternal == null) {
+            return false;
+        }
+        try {
+            Method method = mSetDisplayOffOnlyMethod;
+            if (method == null) {
+                method = powerManagerInternal.getClass().getMethod(
+                        "setDisplayOffOnly", boolean.class);
+                method.setAccessible(true);
+                mSetDisplayOffOnlyMethod = method;
+            }
+            method.invoke(powerManagerInternal, offOnly);
+            return true;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Slog.w(TAG, "Unable to set display-off-only=" + offOnly, e);
+            return false;
+        }
+    }
+
+    private boolean isPowerManagerDisplayOffOnly() {
+        final PowerManagerInternal powerManagerInternal = mPowerManagerInternal;
+        if (powerManagerInternal == null) {
+            return false;
+        }
+        try {
+            Method method = mIsDisplayOffOnlyMethod;
+            if (method == null) {
+                method = powerManagerInternal.getClass().getMethod("isDisplayOffOnly");
+                method.setAccessible(true);
+                mIsDisplayOffOnlyMethod = method;
+            }
+            return (Boolean) method.invoke(powerManagerInternal);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Slog.w(TAG, "Unable to query display-off-only state", e);
+            return false;
+        }
+    }
+
+    /**
+     * Turns the display off while leaving the system awake and activities resumed so
+     * foreground media playback (including activity-bound players) keeps running.
+     */
+    private void enterDisplayOffOnlyMode() {
+        if (mPowerManagerInternal == null) {
+            return;
+        }
+        final int generation;
+        final boolean suppressInput = mInputManagerInternal != null;
+        synchronized (mSmartSleepLock) {
+            // Supersede any pending S3 suspend from an earlier power-button press.
+            mSmartSleepGeneration++;
+            generation = ++mDisplayOffOnlyGeneration;
+            mDisplayOffOnlyActive = true;
+            mDisplayOffOnlyEntering = true;
+            mSwallowDisplayOffOnlyGesture = false;
+            mInputSuppressedForDisplayOffOnly = suppressInput;
+        }
+        if (suppressInput) {
+            mInputManagerInternal.setInteractive(false);
+        }
+        // Make sure no lingering ScreenOff sleep token puts activities to sleep while the
+        // system intentionally stays awake with the display off.
+        updateScreenOffSleepToken(false /* acquire */, false /* isSwappingDisplay */);
+        if (!setPowerManagerDisplayOffOnly(true)) {
+            synchronized (mSmartSleepLock) {
+                mDisplayOffOnlyGeneration++;
+                mDisplayOffOnlyActive = false;
+                mDisplayOffOnlyEntering = false;
+            }
+            restoreInputInteractiveAfterDisplayOffOnly();
+            return;
+        }
+        synchronized (mSmartSleepLock) {
+            mDisplayOffOnlyEntering = false;
+        }
+        Slog.i(TAG, "Smart sleep: media active, display off only");
+        startDisplayOffOnlyWatcher(generation);
+    }
+
+    private void exitDisplayOffOnlyMode(String reason) {
+        if (mPowerManagerInternal == null) {
+            return;
+        }
+        synchronized (mSmartSleepLock) {
+            mDisplayOffOnlyGeneration++;
+            mDisplayOffOnlyActive = false;
+            mDisplayOffOnlyEntering = false;
+            mSwallowDisplayOffOnlyGesture = false;
+        }
+        if (isPowerManagerDisplayOffOnly()) {
+            Slog.i(TAG, "Smart sleep: leaving display off only (" + reason + ")");
+            setPowerManagerDisplayOffOnly(false);
+        }
+        restoreInputInteractiveAfterDisplayOffOnly();
+    }
+
+    private void restoreInputInteractiveAfterDisplayOffOnly() {
+        final boolean restore;
+        synchronized (mSmartSleepLock) {
+            restore = mInputSuppressedForDisplayOffOnly;
+            mInputSuppressedForDisplayOffOnly = false;
+        }
+        if (restore && mInputManagerInternal != null) {
+            mInputManagerInternal.setInteractive(true);
+        }
+    }
+
+    /**
+     * Reconciles local display-off-only state when PowerManager cleared the mode outside
+     * {@link #exitDisplayOffOnlyMode}, for example from a power-key wake-up or a sleep
+     * transition.  Restores input only if the device is still awake; on a real sleep
+     * transition Notifier owns input interactivity.
+     */
+    private boolean reconcileExternalDisplayOffOnlyExit() {
+        if (mSwallowDisplayOffOnlyGesture || isPowerManagerDisplayOffOnly()) {
+            return false;
+        }
+        final boolean wasActiveOrSuppressed;
+        synchronized (mSmartSleepLock) {
+            wasActiveOrSuppressed = mDisplayOffOnlyActive
+                    || mInputSuppressedForDisplayOffOnly;
+            if (!wasActiveOrSuppressed) {
+                return false;
+            }
+            mDisplayOffOnlyActive = false;
+            mDisplayOffOnlyEntering = false;
+        }
+        if (mPowerManager == null || mPowerManager.isInteractive()) {
+            restoreInputInteractiveAfterDisplayOffOnly();
+        } else {
+            synchronized (mSmartSleepLock) {
+                // Notifier drives input interactivity on a real sleep transition.
+                mInputSuppressedForDisplayOffOnly = false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Handles non-interactive motion while display-off-only is active: the first touch turns
+     * the display back on, and the rest of that waking gesture is swallowed so it does not
+     * also reach the foreground app. Once the gesture ends, input becomes interactive again.
+     */
+    private int interceptDisplayOffOnlyMotion(int action) {
+        final int maskedAction = action & MotionEvent.ACTION_MASK;
+        if (mSwallowDisplayOffOnlyGesture) {
+            if (maskedAction == MotionEvent.ACTION_UP
+                    || maskedAction == MotionEvent.ACTION_CANCEL) {
+                mSwallowDisplayOffOnlyGesture = false;
+                restoreInputInteractiveAfterDisplayOffOnly();
+            }
+            return 0;
+        }
+        if (maskedAction != MotionEvent.ACTION_DOWN) {
+            return 0;
+        }
+        synchronized (mSmartSleepLock) {
+            mDisplayOffOnlyGeneration++;
+            mDisplayOffOnlyActive = false;
+            mDisplayOffOnlyEntering = false;
+            mSwallowDisplayOffOnlyGesture = true;
+        }
+        Slog.i(TAG, "Smart sleep: touch while display off only, turning display on");
+        if (isPowerManagerDisplayOffOnly()) {
+            setPowerManagerDisplayOffOnly(false);
+        }
+        // Input stays non-interactive until ACTION_UP/ACTION_CANCEL so the waking tap is
+        // consumed instead of being dispatched to the app.
+        return 0;
+    }
+
+    /**
+     * Watches for media stopping while the display is off only, then falls back to a normal
+     * sleep transition (and S3 suspend) instead of leaving the system awake indefinitely.
+     * Also reconciles input interactivity if display-off-only mode is cleared elsewhere
+     * (for example by an application wake-up event).
+     */
+    private void startDisplayOffOnlyWatcher(final int generation) {
+        new Thread(() -> {
+            try {
+                while (true) {
+                    Thread.sleep(DISPLAY_OFF_ONLY_POLL_MILLIS);
+                    synchronized (mSmartSleepLock) {
+                        if (generation != mDisplayOffOnlyGeneration) {
+                            return;
+                        }
+                    }
+                    if (!isPowerManagerDisplayOffOnly()) {
+                        // Cleared outside this watcher (for example by an application wake-up).
+                        final boolean wasSleeping;
+                        synchronized (mSmartSleepLock) {
+                            if (generation != mDisplayOffOnlyGeneration) {
+                                return;
+                            }
+                            mDisplayOffOnlyActive = false;
+                            wasSleeping = mPowerManager != null && !mPowerManager.isInteractive();
+                            if (wasSleeping) {
+                                // Notifier owns input interactivity on a real sleep transition.
+                                mInputSuppressedForDisplayOffOnly = false;
+                            }
+                        }
+                        if (wasSleeping) {
+                            // Ensure activities see the screen as off even though the display
+                            // was already off before the sleep transition began.
+                            updateScreenOffSleepToken(true /* acquire */, false);
+                        } else {
+                            restoreInputInteractiveAfterDisplayOffOnly();
+                        }
+                        return;
+                    }
+                    if (isMediaActive()) {
+                        continue;
+                    }
+                    Thread.sleep(DISPLAY_OFF_ONLY_MEDIA_STOP_GRACE_MILLIS);
+                    synchronized (mSmartSleepLock) {
+                        if (generation != mDisplayOffOnlyGeneration) {
+                            return;
+                        }
+                    }
+                    if (!isPowerManagerDisplayOffOnly()) {
+                        continue;
+                    }
+                    if (isMediaActive()) {
+                        continue;
+                    }
+                    synchronized (mSmartSleepLock) {
+                        if (generation != mDisplayOffOnlyGeneration) {
+                            return;
+                        }
+                        mDisplayOffOnlyGeneration++;
+                        mDisplayOffOnlyActive = false;
+                        // Notifier drives input interactivity on the sleep transition.
+                        mInputSuppressedForDisplayOffOnly = false;
+                    }
+                    Slog.i(TAG, "Smart sleep: media stopped while display off only, "
+                            + "entering sleep");
+                    sleepDefaultDisplay(SystemClock.uptimeMillis(),
+                            PowerManager.GO_TO_SLEEP_REASON_TIMEOUT, 0);
+                    // The display was already off, so screenTurnedOff() will not fire again
+                    // to acquire the ScreenOff sleep token; acquire it now so activities sleep.
+                    updateScreenOffSleepToken(true /* acquire */, false /* isSwappingDisplay */);
+                    scheduleSmartSuspendAfterPowerButtonSleep();
+                    return;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }, "DisplayOffOnlyWatch").start();
     }
 
     private void shortPressPowerGoHome() {
@@ -5258,6 +5550,10 @@ public class PhoneWindowManager implements WindowManagerPolicy {
         final boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
         boolean isWakeKey = (policyFlags & WindowManagerPolicy.FLAG_WAKE) != 0
                 || event.isWakeKey();
+        if (mDisplayOffOnlyActive && !mDisplayOffOnlyEntering
+                && !mSwallowDisplayOffOnlyGesture) {
+            reconcileExternalDisplayOffOnlyExit();
+        }
 
         if (!mSystemBooted) {
             // If we have not yet booted, don't let key events do anything.
@@ -6057,6 +6353,25 @@ public class PhoneWindowManager implements WindowManagerPolicy {
     @Override
     public int interceptMotionBeforeQueueingNonInteractive(int displayId, int source, int action,
             long whenNanos, int policyFlags) {
+        if (mSwallowDisplayOffOnlyGesture) {
+            return interceptDisplayOffOnlyMotion(action);
+        }
+        if (mDisplayOffOnlyActive || mInputSuppressedForDisplayOffOnly) {
+            if (mDisplayOffOnlyActive && mDisplayOffOnlyEntering) {
+                // Still transitioning into display-off-only; drop events during the switch.
+                return 0;
+            }
+            if (mDisplayOffOnlyActive && mPowerManagerInternal != null
+                    && isPowerManagerDisplayOffOnly()) {
+                return interceptDisplayOffOnlyMotion(action);
+            }
+            if (reconcileExternalDisplayOffOnlyExit()
+                    && (mPowerManager == null || mPowerManager.isInteractive())) {
+                // The display was turned back on outside the touch-to-wake path; let it
+                // reach the app instead of consuming it as a waking gesture.
+                return ACTION_PASS_TO_USER;
+            }
+        }
         if ((policyFlags & FLAG_WAKE) != 0) {
             if (mWindowWakeUpPolicy.wakeUpFromMotion(
                         whenNanos / 1000000, source, action == MotionEvent.ACTION_DOWN)) {
@@ -6470,7 +6785,10 @@ public class PhoneWindowManager implements WindowManagerPolicy {
         if (DEBUG_WAKEUP) Slog.i(TAG, "Display" + displayId + " turned off...");
 
         if (displayId == DEFAULT_DISPLAY) {
-            updateScreenOffSleepToken(true, isSwappingDisplay);
+            if (!(mDisplayOffOnlyActive && mPowerManagerInternal != null
+                    && isPowerManagerDisplayOffOnly())) {
+                updateScreenOffSleepToken(true, isSwappingDisplay);
+            }
             mRequestedOrSleepingDefaultDisplay = false;
             mDefaultDisplayPolicy.screenTurnedOff();
             synchronized (mLock) {
@@ -6519,6 +6837,10 @@ public class PhoneWindowManager implements WindowManagerPolicy {
 
         reportScreenTurningOnToWallpaper(displayId);
         if (displayId == DEFAULT_DISPLAY) {
+            if (mDisplayOffOnlyActive && !mDisplayOffOnlyEntering
+                    && !mSwallowDisplayOffOnlyGesture) {
+                reconcileExternalDisplayOffOnlyExit();
+            }
             Trace.asyncTraceBegin(Trace.TRACE_TAG_WINDOW_MANAGER, "screenTurningOn",
                     0 /* cookie */);
             updateScreenOffSleepToken(false /* acquire */, false /* isSwappingDisplay */);
