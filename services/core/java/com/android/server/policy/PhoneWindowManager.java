@@ -416,6 +416,10 @@ public class PhoneWindowManager implements WindowManagerPolicy {
     // treating stopped media as a reason to enter normal sleep.
     private static final long DISPLAY_OFF_ONLY_POLL_MILLIS = 2000;
     private static final long DISPLAY_OFF_ONLY_MEDIA_STOP_GRACE_MILLIS = 1000;
+    // The userspace dt2w daemon injects KEY_POWER up to ~600 ms after the waking touch
+    // (double-tap gap limit plus tap duration).  Ignore power keys for a short window
+    // after a display-off-only touch wake so that synthetic key cannot toggle the screen.
+    private static final long DISPLAY_OFF_ONLY_TOUCH_WAKE_POWER_KEY_SUPPRESS_MILLIS = 800;
 
     private static final String ACTION_TORCH_OFF =
             "com.android.server.policy.PhoneWindowManager.ACTION_TORCH_OFF";
@@ -465,6 +469,8 @@ public class PhoneWindowManager implements WindowManagerPolicy {
     private volatile boolean mDisplayOffOnlyEntering;
     private volatile boolean mInputSuppressedForDisplayOffOnly;
     private volatile boolean mSwallowDisplayOffOnlyGesture;
+    private volatile boolean mSwallowDt2wPowerKey;
+    private volatile long mDisplayOffOnlyTouchWakeUptimeMillis = -1;
     private volatile Method mSetDisplayOffOnlyMethod;
     private volatile Method mIsDisplayOffOnlyMethod;
 
@@ -1730,6 +1736,42 @@ public class PhoneWindowManager implements WindowManagerPolicy {
     }
 
     /**
+     * The userspace dt2w daemon injects synthetic KEY_POWER events to wake the device
+     * when the display is off.  Its uinput device is merged with SystemSuspend's virtual
+     * power button, so the key events cannot be distinguished by input device.  While
+     * display-off-only mode is active the system is already awake and any touch turns the
+     * display on, so the synthetic power key races with that touch wake-up and toggles the
+     * screen back off.  Ignore a power-key down/up pair arriving shortly after a
+     * display-off-only touch wake while the device is awake.
+     */
+    private boolean shouldIgnorePowerKeyAfterTouchWake(KeyEvent event, boolean down) {
+        if (event.getKeyCode() != KeyEvent.KEYCODE_POWER) {
+            return false;
+        }
+        if (!down) {
+            final boolean swallow = mSwallowDt2wPowerKey;
+            if (swallow) {
+                mSwallowDt2wPowerKey = false;
+            }
+            return swallow;
+        }
+        final long wakeTime = mDisplayOffOnlyTouchWakeUptimeMillis;
+        final long now = SystemClock.uptimeMillis();
+        final boolean justWoke = wakeTime >= 0 && now >= wakeTime
+                && (now - wakeTime)
+                        <= DISPLAY_OFF_ONLY_TOUCH_WAKE_POWER_KEY_SUPPRESS_MILLIS
+                && mPowerManager != null && mPowerManager.isInteractive();
+        if (!justWoke) {
+            mSwallowDt2wPowerKey = false;
+            return false;
+        }
+        mDisplayOffOnlyTouchWakeUptimeMillis = -1;
+        mSwallowDt2wPowerKey = true;
+        Slog.i(TAG, "Smart sleep: ignoring spurious power key after touch wake");
+        return true;
+    }
+
+    /**
      * Handles non-interactive motion while display-off-only is active: the first touch turns
      * the display back on, and the rest of that waking gesture is swallowed so it does not
      * also reach the foreground app. Once the gesture ends, input becomes interactive again.
@@ -1752,6 +1794,7 @@ public class PhoneWindowManager implements WindowManagerPolicy {
             mDisplayOffOnlyActive = false;
             mDisplayOffOnlyEntering = false;
             mSwallowDisplayOffOnlyGesture = true;
+            mDisplayOffOnlyTouchWakeUptimeMillis = SystemClock.uptimeMillis();
         }
         Slog.i(TAG, "Smart sleep: touch while display off only, turning display on");
         if (isPowerManagerDisplayOffOnly()) {
@@ -5590,6 +5633,11 @@ public class PhoneWindowManager implements WindowManagerPolicy {
                 mFujitsuShortcutLastTime = now;
                 showGlobalActions();
             }
+            return 0;
+        }
+
+        if (keyCode == KeyEvent.KEYCODE_POWER
+                && shouldIgnorePowerKeyAfterTouchWake(event, down)) {
             return 0;
         }
 
