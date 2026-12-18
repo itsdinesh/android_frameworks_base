@@ -550,6 +550,28 @@ public class KeyguardViewMediator implements CoreStartable, Dumpable,
     private boolean mPendingLock;
 
     /**
+     * Minimum elapsedRealtime-vs-uptime gap, in milliseconds, for a wake to be considered a
+     * resume from a hardware S3 suspend. uptimeMillis() does not advance while the kernel is
+     * suspended but elapsedRealtime() does, so only a real suspend creates a meaningful gap.
+     * Aborted suspend attempts stay well below this threshold.
+     */
+    private static final long S3_RESUME_KEYGUARD_SKIP_MIN_SUSPEND_MILLIS = 800;
+
+    /**
+     * Timestamps recorded in {@link #onStartedGoingToSleep}, used to detect a wake that
+     * followed a hardware S3 suspend (see {@link #shouldSkipKeyguardAfterS3ResumeLocked()}).
+     */
+    private long mSleepElapsedRealtime;
+    private long mSleepUptimeMillis;
+
+    /**
+     * Set when a wake was detected to follow a hardware S3 suspend and the keyguard was skipped
+     * because it is not secure; swallows any queued keyguard show for that wake until the next
+     * sleep. Cleared in {@link #onStartedGoingToSleep}.
+     */
+    private boolean mSkipKeyguardAfterS3Resume;
+
+    /**
      * When starting to go away, flag a need to show the PIN lock so the keyguard can be brought
      * back.
      */
@@ -1665,6 +1687,9 @@ public class KeyguardViewMediator implements CoreStartable, Dumpable,
             mDeviceInteractive = false;
             mPowerGestureIntercepted = false;
             mGoingToSleep = true;
+            mSkipKeyguardAfterS3Resume = false;
+            mSleepElapsedRealtime = mSystemClock.elapsedRealtime();
+            mSleepUptimeMillis = mSystemClock.uptimeMillis();
 
             // Lock immediately based on setting if secure (user has a pin/pattern/password).
             // This also "locks" the device when not secure to provide easy access to the
@@ -1930,7 +1955,8 @@ public class KeyguardViewMediator implements CoreStartable, Dumpable,
         // TODO: Rename all screen off/on references to interactive/sleeping
         synchronized (this) {
             mDeviceInteractive = true;
-            if (mPendingLock && !cameraGestureTriggered && !mWakeAndUnlocking) {
+            if (!shouldSkipKeyguardAfterS3ResumeLocked()
+                    && mPendingLock && !cameraGestureTriggered && !mWakeAndUnlocking) {
                 doKeyguardLocked(null);
             }
             mAnimatingScreenOff = false;
@@ -1959,6 +1985,51 @@ public class KeyguardViewMediator implements CoreStartable, Dumpable,
 
     public void onScreenTurnedOff() {
         mUpdateMonitor.dispatchScreenTurnedOff();
+    }
+
+    /**
+     * Detects a wake that followed a hardware S3 suspend and, when the keyguard is not secure,
+     * hides or cancels the lockscreen so the device resumes straight into the app that was in
+     * the foreground before it went to sleep.
+     *
+     * uptimeMillis() does not advance while the kernel is suspended, but elapsedRealtime()
+     * does, so a gap between the two since the device went to sleep proves the device actually
+     * suspended in between. On this device suspend only occurs from the smart-sleep paths
+     * (power button with no media, media-stop fallback and the Sleep power-menu action), so
+     * this effectively targets wakes from S3 sleep.
+     *
+     * Must be called with {@code this} held, before any pending lock is committed on wake.
+     */
+    private boolean shouldSkipKeyguardAfterS3ResumeLocked() {
+        final int currentUser = mSelectedUserInteractor.getSelectedUserId();
+        final long suspendMillis =
+                (mSystemClock.elapsedRealtime() - mSleepElapsedRealtime)
+                - (mSystemClock.uptimeMillis() - mSleepUptimeMillis);
+        if (suspendMillis < S3_RESUME_KEYGUARD_SKIP_MIN_SUSPEND_MILLIS) {
+            return false;
+        }
+        if (mLockPatternUtils.isSecure(currentUser)
+                || mUpdateMonitor.isUserInLockdown(currentUser)) {
+            // A secure credential must never be bypassed; keep the normal lockscreen flow.
+            Log.i(TAG, "Waking from S3 suspend, keyguard is secure, showing lockscreen");
+            return false;
+        }
+        if (!mShowing && !mPendingLock) {
+            return false;
+        }
+        Log.i(TAG, "Waking from S3 suspend (suspended " + suspendMillis
+                + "ms), resuming previous app without showing the lockscreen");
+        mSkipKeyguardAfterS3Resume = true;
+        setPendingLock(false);
+        mLockLater = false;
+        if (mShowing) {
+            // The keyguard was already shown while the screen was off; hide it before the
+            // display turns on. mWakeAndUnlocking suppresses the unlock window animations,
+            // exactly like the biometric wake-and-unlock path.
+            mWakeAndUnlocking = true;
+            hideLocked();
+        }
+        return true;
     }
 
     private void maybeSendUserPresentBroadcast() {
@@ -2882,6 +2953,15 @@ public class KeyguardViewMediator implements CoreStartable, Dumpable,
                 notifyLockNowCallback();
                 return;
             }
+            if (mSkipKeyguardAfterS3Resume && !mLockPatternUtils.isSecure(currentUser)
+                    && !mUpdateMonitor.isUserInLockdown(currentUser)) {
+                // A show request raced with (or was queued during) the S3 resume skip; the
+                // keyguard must stay hidden until the device sleeps again.
+                if (DEBUG) Log.d(TAG, "ignoring handleShow after S3 resume");
+                notifyLockNowCallback();
+                return;
+            }
+            mSkipKeyguardAfterS3Resume = false;
             if (DEBUG) Log.d(TAG, "handleShow");
 
             mKeyguardExitAnimationRunner = null;
