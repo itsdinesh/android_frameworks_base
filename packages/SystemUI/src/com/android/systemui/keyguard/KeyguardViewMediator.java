@@ -572,6 +572,24 @@ public class KeyguardViewMediator implements CoreStartable, Dumpable,
     private boolean mSkipKeyguardAfterS3Resume;
 
     /**
+     * While set, the display is kept off after an S3 resume until the keyguard exit has
+     * actually finished. Without this the display turns on over the still-visible keyguard and
+     * the hide animation plays on-screen instead of behind the blank panel, which is seen as a
+     * brief unlock flash. Released by {@link #onKeyguardExitFinished()} or by
+     * {@link #S3_RESUME_DISPLAY_HOLD_TIMEOUT_MILLIS}, whichever comes first.
+     */
+    private boolean mHoldDisplayUntilKeyguardExit;
+    private final Runnable mReleaseDisplayHoldRunnable = this::releaseDisplayHold;
+    private final List<Runnable> mDisplayHoldEndListeners = new ArrayList<>();
+
+    /**
+     * Safety bound for {@link #mHoldDisplayUntilKeyguardExit}. Must stay comfortably below the
+     * window manager's keyguard drawn timeout (1000 ms once booted) so a stuck exit can never
+     * hold the display off for longer than the stock gate would.
+     */
+    private static final long S3_RESUME_DISPLAY_HOLD_TIMEOUT_MILLIS = 400;
+
+    /**
      * When starting to go away, flag a need to show the PIN lock so the keyguard can be brought
      * back.
      */
@@ -2027,9 +2045,51 @@ public class KeyguardViewMediator implements CoreStartable, Dumpable,
             // display turns on. mWakeAndUnlocking suppresses the unlock window animations,
             // exactly like the biometric wake-and-unlock path.
             mWakeAndUnlocking = true;
+            // The hide is asynchronous (main thread -> background executor -> binder to
+            // window manager -> binder back), so hold the display off until it has finished.
+            // Otherwise the display comes on over the keyguard and its exit is visible.
+            mHoldDisplayUntilKeyguardExit = true;
+            mHandler.removeCallbacks(mReleaseDisplayHoldRunnable);
+            mHandler.postDelayed(mReleaseDisplayHoldRunnable,
+                    S3_RESUME_DISPLAY_HOLD_TIMEOUT_MILLIS);
             hideLocked();
         }
         return true;
+    }
+
+    private void releaseDisplayHold() {
+        final List<Runnable> listeners;
+        synchronized (this) {
+            if (!mHoldDisplayUntilKeyguardExit) {
+                return;
+            }
+            mHoldDisplayUntilKeyguardExit = false;
+            listeners = new ArrayList<>(mDisplayHoldEndListeners);
+            mDisplayHoldEndListeners.clear();
+        }
+        mHandler.removeCallbacks(mReleaseDisplayHoldRunnable);
+        for (Runnable listener : listeners) {
+            listener.run();
+        }
+    }
+
+    /**
+     * Registers a listener to be run exactly once when an active S3-resume display hold ends.
+     * If no hold is active the listener runs immediately. Used by
+     * {@link com.android.systemui.keyguard.KeyguardService} to chain window manager's drawn
+     * callback onto the hold.
+     *
+     * @return true if a hold was active and the listener was deferred, false if it ran at once.
+     */
+    public boolean runWhenS3ResumeDisplayHoldEnds(Runnable listener) {
+        synchronized (this) {
+            if (mHoldDisplayUntilKeyguardExit) {
+                mDisplayHoldEndListeners.add(listener);
+                return true;
+            }
+        }
+        listener.run();
+        return false;
     }
 
     private void maybeSendUserPresentBroadcast() {
@@ -3418,6 +3478,8 @@ public class KeyguardViewMediator implements CoreStartable, Dumpable,
 
     private void onKeyguardExitFinished() {
         if (DEBUG) Log.d(TAG, "onKeyguardExitFinished()");
+        // The keyguard window is gone; the display can come on without revealing the exit.
+        releaseDisplayHold();
         // only play "unlock" noises if not on a call (since the incall UI
         // disables the keyguard)
         if (TelephonyManager.EXTRA_STATE_IDLE.equals(mPhoneState)) {

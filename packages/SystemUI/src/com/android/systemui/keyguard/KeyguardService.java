@@ -505,7 +505,7 @@ public class KeyguardService extends Service {
             Trace.beginAsyncSection(onDrawWaitingTraceTag, traceCookie);
 
             // Ensure the drawn callback is only ever called once
-            mScreenOnCoordinator.onScreenTurningOn(new Runnable() {
+            final Runnable onDrawnOnce = new Runnable() {
                 boolean mInvoked;
                 @Override
                 public void run() {
@@ -522,7 +522,16 @@ public class KeyguardService extends Service {
                         Log.w(TAG, "KeyguardDrawnCallback#onDrawn() invoked > 1 times");
                     }
                 }
-            });
+            };
+            // After a resume from S3 the keyguard is being dismissed, but its exit is
+            // asynchronous. Holding the drawn callback keeps the display off until the exit has
+            // finished, so the user never sees the keyguard being dismissed on-screen.
+            final boolean displayHeld = mKeyguardViewMediator
+                    .runWhenS3ResumeDisplayHoldEnds(() -> mScreenOnCoordinator
+                            .onScreenTurningOn(onDrawnOnce));
+            if (!displayHeld) {
+                mScreenOnCoordinator.onScreenTurningOn(onDrawnOnce);
+            }
 
             Trace.endSection();
         }
