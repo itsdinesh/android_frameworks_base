@@ -2331,6 +2331,10 @@ class DatabaseHelper extends SQLiteOpenHelper {
             loadIntegerSetting(stmt, Settings.Secure.LONG_PRESS_TIMEOUT,
                     R.integer.def_long_press_timeout_millis);
 
+            // LineageOS: inverted 3-button navigation layout in taskbar mode. Key is referenced
+            // by name by SystemUI (NavigationBarInflaterView.NAV_BAR_INVERSE) and the launcher.
+            loadIntegerSetting(stmt, "sysui_nav_bar_inverse", R.integer.def_sysui_nav_bar_inverse);
+
             loadBooleanSetting(stmt, Settings.Secure.TOUCH_EXPLORATION_ENABLED,
                     R.bool.def_touch_exploration_enabled);
 
