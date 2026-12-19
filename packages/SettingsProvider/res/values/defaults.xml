@@ -129,6 +129,9 @@
          in taskbar mode (LineageOS). 0 == normal, 1 == inverted. -->
     <integer name="def_sysui_nav_bar_inverse">0</integer>
 
+    <!-- Default for Settings.Global.ANIMATOR_DURATION_SCALE -->
+    <fraction name="def_animator_duration_scale">100%</fraction>
+
     <!-- Default for Settings.Secure.MULTI_PRESS_TIMEOUT -->
     <integer name="def_multi_press_timeout_millis">300</integer>
 
