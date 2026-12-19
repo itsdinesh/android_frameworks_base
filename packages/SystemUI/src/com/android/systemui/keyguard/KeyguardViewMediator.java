@@ -575,8 +575,11 @@ public class KeyguardViewMediator implements CoreStartable, Dumpable,
      * While set, the display is kept off after an S3 resume until the keyguard exit has
      * actually finished. Without this the display turns on over the still-visible keyguard and
      * the hide animation plays on-screen instead of behind the blank panel, which is seen as a
-     * brief unlock flash. Released by {@link #onKeyguardExitFinished()} or by
-     * {@link #S3_RESUME_DISPLAY_HOLD_TIMEOUT_MILLIS}, whichever comes first.
+     * brief unlock flash. Released by the mediator's {@code keyguardGone()} callback, which runs
+     * once the keyguard view has been hidden, or by
+     * {@link #S3_RESUME_DISPLAY_HOLD_TIMEOUT_MILLIS}, whichever comes first. It is deliberately
+     * not released from {@link #onKeyguardExitFinished()}: that runs when the exit animation ends,
+     * one step before the keyguard view is actually hidden.
      */
     private boolean mHoldDisplayUntilKeyguardExit;
     private final Runnable mReleaseDisplayHoldRunnable = this::releaseDisplayHold;
@@ -911,6 +914,9 @@ public class KeyguardViewMediator implements CoreStartable, Dumpable,
             if (DEBUG) Log.d(TAG, "keyguardGone");
             mKeyguardViewControllerLazy.get().setKeyguardGoingAwayState(false);
             mKeyguardDisplayManager.hide();
+            // The keyguard view has been hidden and its display is gone; only now is it safe to
+            // let the display turn on without revealing the exit (S3 resume skip).
+            releaseDisplayHold();
             mUpdateMonitor.startBiometricWatchdog();
 
             // It's possible that the device was unlocked (via BOUNCER or Fingerprint) while
@@ -3478,9 +3484,7 @@ public class KeyguardViewMediator implements CoreStartable, Dumpable,
 
     private void onKeyguardExitFinished() {
         if (DEBUG) Log.d(TAG, "onKeyguardExitFinished()");
-        // The keyguard window is gone; the display can come on without revealing the exit.
-        releaseDisplayHold();
-        // only play "unlock" noises if not on a call (since the incall UI
+        // Only play "unlock" noises if not on a call (since the incall UI
         // disables the keyguard)
         if (TelephonyManager.EXTRA_STATE_IDLE.equals(mPhoneState)) {
             if (mShowing && mDeviceInteractive) {
